@@ -12,7 +12,9 @@
  *                        [-samsung-level] [-ref ref.ssc] [-o out.ssc]
  * A comma-separated bitrate list switches the bitrate every frame (frame k uses entry k mod n).
  * Output: key=value lines. Exit status 0 only if every frame decoded and every tell matched. */
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,9 +30,11 @@ static unsigned char *read_file(const char *path, long *len) {
     FILE *f = fopen(path, "rb");
     unsigned char *buf;
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    *len = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) || (*len = ftell(f)) < 0 ||
+        (uintmax_t)*len >= SIZE_MAX || fseek(f, 0, SEEK_SET)) {
+        fclose(f);
+        return NULL;
+    }
     buf = (unsigned char *)malloc((size_t)*len + 1);
     if (buf && fread(buf, 1, (size_t)*len, f) != (size_t)*len) {
         free(buf);
@@ -46,26 +50,44 @@ typedef struct {
     unsigned char **data;
 } frame_list;
 
-static void parse_ssc(const unsigned char *d, long size, frame_list *fl) {
+static void free_frame_list(frame_list *fl) {
+    /* Frame pointers borrow bytes from the caller's SSC buffer. */
+    free(fl->data);
+    free(fl->len);
+}
+
+static int parse_ssc(const unsigned char *d, long size, frame_list *fl) {
     long p = 0;
     int cap = 1024;
     fl->n = 0;
     fl->len = (int *)malloc(sizeof(int) * cap);
     fl->data = (unsigned char **)malloc(sizeof(unsigned char *) * cap);
-    while (p + 2 <= size) {
+    if (!fl->len || !fl->data) return -1;
+    while (size - p >= 2) {
         int l = d[p] | d[p + 1] << 8;
         p += 2;
-        if (p + l > size) break;
+        if (l > size - p) break;
         if (fl->n == cap) {
+            int *len;
+            unsigned char **data;
+
+            if (cap > INT_MAX / 2 || (size_t)cap > SIZE_MAX / 2 / sizeof *data ||
+                (size_t)cap > SIZE_MAX / 2 / sizeof *len)
+                return -1;
             cap *= 2;
-            fl->len = (int *)realloc(fl->len, sizeof(int) * cap);
-            fl->data = (unsigned char **)realloc(fl->data, sizeof(unsigned char *) * cap);
+            len = realloc(fl->len, sizeof *len * cap);
+            if (!len) return -1;
+            fl->len = len;
+            data = realloc(fl->data, sizeof *data * cap);
+            if (!data) return -1;
+            fl->data = data;
         }
         fl->len[fl->n] = l;
         fl->data[fl->n] = (unsigned char *)d + p;
         fl->n++;
         p += l;
     }
+    return 0;
 }
 
 /* SNR in dB of y (decoded, interleaved stereo float in 16-bit units) against x (reference). The decoder output
@@ -93,6 +115,7 @@ static int decode_all(const frame_list *fl, int rate, float *out, long nsamp_max
     float pcm[2 * N];
     unsigned char tmp[4096];
     int k, errors = 0;
+    if (!dec) return -1;
     *pad_count = 0;
     for (k = 0; k < fl->n && (long)(k + 1) * N <= nsamp_max; k++) {
         const unsigned char *f = fl->data[k];
@@ -120,14 +143,15 @@ int main(int argc, char **argv) {
     int rate = 44100, bitrate = 192000, bits = 16, mono = 0, samsung_level = 0, a, nrates = 1;
     int rates_list[32] = {192000};
     long in_len, nsamp, i;
-    unsigned char *in_raw;
-    float *x, *y_ours, *y_ref = NULL;
-    int16_t *pcm16;
+    unsigned char *in_raw, *ref_buf = NULL;
+    float *x = NULL, *y_ours = NULL, *y_ref = NULL;
+    int16_t *pcm16 = NULL;
     int nframes, k, tell_mismatch = 0, enc_errors = 0, dec_errors, transient = 0, silent = 0, pf = 0;
-    int *enc_tells, *dec_tells;
-    frame_list ours, ref;
-    unsigned char *ours_buf;
+    int *enc_tells = NULL, *dec_tells = NULL;
+    frame_list ours = {0}, ref = {0};
+    unsigned char *ours_buf = NULL;
     long ours_size = 0;
+    int status = 2;
     ssc_encoder *enc;
     FILE *fo = NULL;
 
@@ -158,11 +182,17 @@ int main(int argc, char **argv) {
         return 2;
     }
     nsamp = in_len / 2 / (mono ? 1 : 2);
+    if (nsamp / N > INT_MAX || nsamp / N > LONG_MAX / (SSC_ENC_MAX_FRAME_BYTES + 2) ||
+        (size_t)nsamp > SIZE_MAX / 2 / sizeof *x) {
+        fprintf(stderr, "input too large\n");
+        goto out;
+    }
     nframes = (int)(nsamp / N);
     nsamp = (long)nframes * N;
     /* interleaved stereo reference signal in 16-bit units (mono is duplicated) */
     x = (float *)malloc(sizeof(float) * 2 * nsamp);
     pcm16 = (int16_t *)malloc(sizeof(int16_t) * 2 * nsamp);
+    if (nsamp && (!x || !pcm16)) goto nomem;
     for (i = 0; i < nsamp; i++) {
         int c;
         for (c = 0; c < 2; c++) {
@@ -174,14 +204,15 @@ int main(int argc, char **argv) {
     }
 
     /* encode */
-    enc = ssc_encoder_create(rate);
-    if (!enc) {
-        fprintf(stderr, "encoder create failed\n");
-        return 2;
-    }
     ours_buf = (unsigned char *)malloc((size_t)nframes * (SSC_ENC_MAX_FRAME_BYTES + 2));
     enc_tells = (int *)malloc(sizeof(int) * nframes);
     dec_tells = (int *)malloc(sizeof(int) * nframes);
+    if (nframes && (!ours_buf || !enc_tells || !dec_tells)) goto nomem;
+    enc = ssc_encoder_create(rate);
+    if (!enc) {
+        fprintf(stderr, "encoder create failed\n");
+        goto out;
+    }
     for (k = 0; k < nframes; k++) {
         unsigned char *f = ours_buf + ours_size + 2;
         ssc_encoder_frame_info info;
@@ -215,13 +246,15 @@ int main(int argc, char **argv) {
         fwrite(ours_buf, 1, (size_t)ours_size, fo);
         fclose(fo);
     }
-    parse_ssc(ours_buf, ours_size, &ours);
+    if (parse_ssc(ours_buf, ours_size, &ours) < 0) goto nomem;
 
     /* decode our frames, compare tells */
     y_ours = (float *)calloc((size_t)2 * nsamp, sizeof(float));
+    if (nsamp && !y_ours) goto nomem;
     {
         int pads;
         dec_errors = decode_all(&ours, rate, y_ours, nsamp, dec_tells, &pads);
+        if (dec_errors < 0) goto nomem;
     }
     for (k = 0; k < ours.n; k++)
         if (enc_tells[k] != dec_tells[k]) {
@@ -255,11 +288,11 @@ int main(int argc, char **argv) {
 
     if (ref_path) {
         long ref_size;
-        unsigned char *ref_buf = read_file(ref_path, &ref_size);
+        ref_buf = read_file(ref_path, &ref_size);
         if (ref_buf) {
             int size_mismatch = 0, header_mismatch = 0, ref_errors, pads, ncmp;
             long ref_nsamp;
-            parse_ssc(ref_buf, ref_size, &ref);
+            if (parse_ssc(ref_buf, ref_size, &ref) < 0) goto nomem;
             ncmp = ref.n < ours.n ? ref.n : ours.n;
             for (k = 0; k < ncmp; k++) {
                 if (ref.len[k] != ours.len[k]) size_mismatch++;
@@ -273,7 +306,9 @@ int main(int argc, char **argv) {
             }
             ref_nsamp = (long)ref.n * N < nsamp ? (long)ref.n * N : nsamp;
             y_ref = (float *)calloc((size_t)2 * nsamp, sizeof(float));
+            if (nsamp && !y_ref) goto nomem;
             ref_errors = decode_all(&ref, rate, y_ref, ref_nsamp, NULL, &pads);
+            if (ref_errors < 0) goto nomem;
             printf("ref_frames=%d\n", ref.n);
             printf("ref_frame_bytes=%d\n", ref.n ? ref.len[0] : 0);
             printf("ref_header=%02x %02x %02x %02x\n", ref.n ? ref.data[0][0] : 0, ref.n ? ref.data[0][1] : 0,
@@ -286,7 +321,27 @@ int main(int argc, char **argv) {
             /* SNR over the frames both streams cover, so the two numbers are comparable */
             printf("snr_ours_common=%.2f\n", snr_db(x, y_ours, ref_nsamp));
             printf("snr_ref=%.2f\n", snr_db(x, y_ref, ref_nsamp));
+        } else {
+            fprintf(stderr, "cannot read reference\n");
+            goto out;
         }
     }
-    return (enc_errors || dec_errors || tell_mismatch) ? 1 : 0;
+    status = (enc_errors || dec_errors || tell_mismatch) ? 1 : 0;
+    goto out;
+
+nomem:
+    fprintf(stderr, "out of memory\n");
+out:
+    free(y_ref);
+    free_frame_list(&ref);
+    free(ref_buf);
+    free(y_ours);
+    free_frame_list(&ours);
+    free(dec_tells);
+    free(enc_tells);
+    free(ours_buf);
+    free(pcm16);
+    free(x);
+    free(in_raw);
+    return status;
 }
