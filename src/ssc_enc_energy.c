@@ -34,7 +34,7 @@ static int coarse_pass(int end, const int16_t *x, int16_t *oldE, int32_t budget,
             int32_t f, q, tmp, decay_bound, old = oldE[k];
             int32_t oldc = old < -Q10(9) ? -Q10(9) : old;
             int qi, qi0, bits_left, tell;
-            f = ((int32_t)x[k] << 7) - ((coef * oldc + 128) >> 8) - prev[c];
+            f = (int32_t)x[k] * 128 - ((coef * oldc + 128) >> 8) - prev[c];
             qi = (f + (1 << (SSCE_DB_SHIFT + 6))) >> (SSCE_DB_SHIFT + 7); /* round to nearest */
             decay_bound = old - max_decay;
             if (decay_bound < -Q10(28)) decay_bound = -Q10(28);
@@ -62,9 +62,9 @@ static int coarse_pass(int end, const int16_t *x, int16_t *oldE, int32_t budget,
             } else {
                 qi = -1;
             }
-            error[k] = (int16_t)(((f + 64) >> 7) - (qi << SSCE_DB_SHIFT));
-            badness += abs(qi0 - qi);
             q = (int32_t)((uint32_t)qi << SSCE_DB_SHIFT);
+            error[k] = (int16_t)(((f + 64) >> 7) - q);
+            badness += abs(qi0 - qi);
             tmp = ((coef * oldc + 128) >> 8) + prev[c] + (int32_t)((uint32_t)q << 7);
             if (tmp < -(28 << (SSCE_DB_SHIFT + 7))) tmp = -(28 << (SSCE_DB_SHIFT + 7));
             oldE[k] = (int16_t)((tmp + 64) >> 7);
