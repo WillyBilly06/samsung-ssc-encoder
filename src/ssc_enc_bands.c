@@ -151,6 +151,9 @@ static void alg_quant(float *X, int N, int K, int spread, int B, sscenc_ec *ec) 
     int iy[SSCE_MAX_BAND_N], j, i, pulsesLeft;
     float sum = 0, xy = 0, yy = 0;
 
+    /* The pulse search needs at least one bin for the residual pulses. */
+    if (N <= 0) return;
+
     exp_rotation(X, N, 1, B, K, spread);
     for (j = 0; j < N; j++) {
         absx[j] = fabsf(X[j]);
